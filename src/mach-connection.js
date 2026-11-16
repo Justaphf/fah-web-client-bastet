@@ -34,6 +34,10 @@ class MachConnection {
 
   get_id()        {return this.mach.get_id()}
 
+  // The machine's id, the account's id and the machine's key for sealing, as
+  // a verified login established them
+  get_login()     {}
+
   on_open()       {this.mach.on_open()}
   on_close()      {this.mach.on_close()}
   on_message(msg) {this.mach.on_message(msg)}

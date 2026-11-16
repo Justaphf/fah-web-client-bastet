@@ -91,7 +91,11 @@ class Sock {
 
   send(msg) {
     if (this.connected) this.ws.send(JSON.stringify(msg))
-    else console.debug('Cannot send message, not connected:', msg)
+
+    // These carry the machine's local settings
+    else if (!(msg && typeof msg.cmd == 'string' &&
+               msg.cmd.startsWith('clickhouse')))
+      console.debug('Cannot send message, not connected:', msg)
   }
 }
 

@@ -47,10 +47,29 @@ class Node extends Sock {
   is_loading() {return this.state.loading}
 
 
+  // Only a key like the ones clients make, for which the id is the hash of its
+  // modulus, is used to encrypt to the machine
+  async _seal_key(data, id) {
+    try {
+      let key = await this.crypto.spki_import(data, 'RSA-OAEP')
+      let {modulusLength, publicExponent} = key.algorithm
+      let e = this.util.buf2str(publicExponent).replace(/^\0+/, '')
+
+      if (e == '\x01\x00\x01' && 2048 <= modulusLength &&
+          await this.crypto.pubkey_id(key) == id) return key
+    } catch (e) {}
+  }
+
+
   async _mach_add(msg) {
+    // The account the login must be for, as it is now
+    let account = this.id
+    if (typeof account != 'string' || !account)
+      throw 'Machine login before the account login'
+
     // Load mach public key
-    let pubkey =
-      await this.crypto.spki_import(this.util.base64_decode(msg.pubkey))
+    let spki   = this.util.base64_decode(msg.pubkey)
+    let pubkey = await this.crypto.spki_import(spki)
 
     // Compute mach ID from public key
     let id = await this.crypto.pubkey_id(pubkey)
@@ -62,14 +81,16 @@ class Node extends Sock {
     if (!result) throw 'Invalid machine signature'
 
     // Check that message is for this account
-    if (msg.payload.account != this.id)
+    if (msg.payload.account != account)
       throw ('Machine login ' + msg.payload.account +
-             ' is not for this account ' + this.id)
+             ' is not for this account ' + account)
 
     // Decrypt cipher key
     let key = this.util.base64_decode(msg.payload.key)
     key = await this.crypto.rsa_decrypt(this.deckey, key)
     key = await this.crypto.aes_import(key)
+
+    let login = {id, account, key: await this._seal_key(spki, id)}
 
     let mach = this.ctx.$machs.get(id)
 
@@ -81,7 +102,7 @@ class Node extends Sock {
 
     if (mach) {
       console.log('Adding node machine connection', id)
-      let conn = new NodeMachConn(this.ctx, mach, key)
+      let conn = new NodeMachConn(this.ctx, mach, key, login)
       mach.set_conn(conn)
       await conn.open()
 

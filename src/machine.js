@@ -39,6 +39,11 @@ const value_max    = 1e18
 const text_max     = 256
 
 
+// ClickHouse requests per machine, kept out of the reactive machine as they
+// may carry a password
+const clickhouse_lanes = new WeakMap()
+
+
 function is_num(x, max = value_max) {
   return typeof x == 'number' && Math.abs(x) <= max
 }
@@ -168,6 +173,7 @@ class Machine {
       name:      id,
       connected: false,
       last_connected: 0,
+      session:   0,
       data:      {}
     })
   }
@@ -228,7 +234,21 @@ class Machine {
 
 
   get_conn() {return this.conn}
-  set_conn(conn) {this.conn = conn}
+
+
+  // A new login can replace a relayed connection without a disconnect.  The
+  // ClickHouse requests waiting for the old one end as on a close, and none
+  // goes out on the new one before its first state: a reply that came first
+  // would be dropped and the request run into its timeout.
+  set_conn(conn) {
+    if (conn && toRaw(conn) !== toRaw(this.conn)) {
+      this._end_clickhouse()
+      this.chHeld = true
+    }
+    this.conn = conn
+  }
+
+
   is_direct() {return this.get_conn() && this.get_conn().is_direct()}
 
 
@@ -294,19 +314,24 @@ class Machine {
   is_connected() {return this.state.connected}
 
 
+  // Counts the sessions with the client, also those of a new relayed login
+  // that replaced the connection while connected
+  get_session() {return this.state.session}
+
+
   // The client this machine talks to.  Pointing the direct connection at
   // another address changes it at once, its id when the other client first
-  // answers.  A reconnect changes neither.
+  // answers.  A reconnect changes neither, a new relayed login does.
   get_target() {
-    let sock = this.is_direct() ? toRaw(this.get_conn().sock) : undefined
-    return {id: this.get_id(), sock}
+    let conn = toRaw(this.get_conn())
+    return {id: this.get_id(), conn: this.is_direct() ? conn.sock : conn}
   }
 
 
   is_connected_to(target) {
     let now = this.get_target()
     return this.is_connected() && now.id === target.id &&
-      now.sock === target.sock
+      now.conn === target.conn
   }
 
 
@@ -435,6 +460,23 @@ class Machine {
   }
 
 
+  // For the direct connection, and a relayed one if the client has these
+  // settings.  Requests and replies are never logged, they may carry a
+  // password.  A connection test runs beside the other requests, each kind
+  // one at a time.  Resolves with the reply, or undefined after timeout
+  // seconds or, if current() is false at the request's turn, unsent.
+  request_clickhouse(cmd, data = {}, timeout = 30, current) {
+    return new Promise(resolve => {
+      if (!this.is_direct() && !this.get_info().clickhouse) return resolve()
+      let lane = this._clickhouse_lane(cmd)
+      this.chID = (this.chID || 0) + 1
+      let msg = Object.assign({}, data, {cmd, id: this.chID})
+      lane.queue.push({msg, timeout, resolve, current})
+      this._send_clickhouse(lane)
+    })
+  }
+
+
   visualize_unit(unit) {
     if (this.vizUnit == unit) return
     this.vizUnit = unit
@@ -469,6 +511,7 @@ class Machine {
 
   on_close() {
     this._end_gpu_history()
+    this._end_clickhouse()
     this.state.connected = false
     this.state.last_connected = new Date().getTime()
   }
@@ -478,12 +521,24 @@ class Machine {
 
 
   async on_message(msg) {
+    // Sent only to this browser, the third element echoes the request id.
+    // Never a state, also not one of an earlier connection that came late.
+    if (Array.isArray(msg) && typeof msg[0] == 'string' &&
+        msg[0].startsWith('clickhouse'))
+      return !this.first && msg.length == 3 &&
+        this._on_clickhouse(msg[2], msg[1])
+
     console.debug(this.get_name() + ':', msg)
 
     if (this.first) {
       this.first = false
       this.state.connected = true
       this.state.data = new Updatable(msg)
+      this.state.session++
+
+      this.chHeld = false
+      for (let lane of Object.values(this._clickhouse_lanes()))
+        this._send_clickhouse(lane)
 
       if (this.vizUnit)    this._send_viz_enable()
       if (this.logEnabled) this._send_log_enable()
@@ -644,6 +699,95 @@ class Machine {
 
     this._end_gpu_history()
     this._send_gpu_history()
+  }
+
+
+  _clickhouse_lanes() {return clickhouse_lanes.get(toRaw(this)) || {}}
+
+
+  _clickhouse_lane(cmd) {
+    let mach = toRaw(this)
+    if (!clickhouse_lanes.has(mach))
+      clickhouse_lanes.set(mach, {test: {queue: []}, other: {queue: []}})
+    let lanes = clickhouse_lanes.get(mach)
+    return lanes[cmd == 'clickhouse_test' ? 'test' : 'other']
+  }
+
+
+  // The payload is only kept until it is sent
+  _send_clickhouse(lane) {
+    if (lane.sent || !lane.queue.length) return
+    if (!this.is_connected()) return this._end_clickhouse()
+    if (this.chHeld) return this._hold_clickhouse(lane)
+
+    let request = lane.queue[0]
+    let {msg, timeout, deadline} = request
+    let wait = deadline ? deadline - Date.now() : timeout * 1000
+    clearTimeout(request.expiry)
+
+    // A held request whose time ran out is not sent either
+    if ((deadline && wait <= 0) || (request.current && !request.current())) {
+      lane.queue.shift()
+      request.resolve()
+      return this._send_clickhouse(lane)
+    }
+
+    let id = msg.id
+    delete request.msg
+    request.id = id
+    request.timer = setTimeout(() => this._on_clickhouse(id), wait)
+    lane.sent = request
+
+    // A send that failed ends the request as if no reply came
+    let sending = this.get_conn().send(msg)
+    if (sending && sending.catch) sending.catch(() => this._on_clickhouse(id))
+  }
+
+
+  // A request made while held still ends within its timeout
+  _hold_clickhouse(lane) {
+    for (let request of lane.queue) {
+      if (request.deadline) continue
+      request.deadline = Date.now() + request.timeout * 1000
+      request.expiry = setTimeout(() => {
+        let i = lane.queue.indexOf(request)
+        if (i < 0) return
+        lane.queue.splice(i, 1)
+        request.resolve()
+        this._send_clickhouse(lane)
+      }, request.timeout * 1000)
+    }
+  }
+
+
+  _end_clickhouse() {
+    for (let lane of Object.values(this._clickhouse_lanes())) {
+      if (lane.sent) clearTimeout(lane.sent.timer)
+      lane.sent = undefined
+      for (let request of lane.queue.splice(0)) {
+        clearTimeout(request.expiry)
+        request.resolve()
+      }
+    }
+  }
+
+
+  // A reply after the timeout is dropped
+  _on_clickhouse(id, reply) {
+    let lane = Object.values(this._clickhouse_lanes())
+      .find(lane => lane.sent && lane.sent.id === id)
+    if (!lane) return
+
+    let request = lane.sent
+    clearTimeout(request.timer)
+    lane.sent = undefined
+    lane.queue.shift()
+    request.resolve(reply)
+
+    // A caller that can still drop the next request sees this reply first
+    if ((lane.queue[0] || {}).current)
+      setTimeout(() => this._send_clickhouse(lane))
+    else this._send_clickhouse(lane)
   }
 
 

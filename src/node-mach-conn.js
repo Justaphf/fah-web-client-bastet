@@ -30,11 +30,12 @@ import MachConnection from './mach-connection.js'
 
 
 class NodeMachConn extends MachConnection {
-  constructor(ctx, mach, key) {
+  constructor(ctx, mach, key, login) {
     super(mach)
-    this.ctx  = ctx
-    this.key  = key
-    this.ivs  = {}
+    this.ctx   = ctx
+    this.key   = key
+    this.login = login
+    this.ivs   = {}
   }
 
 
@@ -53,6 +54,7 @@ class NodeMachConn extends MachConnection {
 
   // From MachConnection
   is_connected() {return true}
+  get_login()    {return this.login}
 
 
   async send(msg) {
@@ -65,7 +67,11 @@ class NodeMachConn extends MachConnection {
 
 
   async _send(msg) {
-    console.debug('Sending:', msg)
+    // These carry the machine's local settings
+    let cmd = (msg.content || {}).cmd
+    if (typeof cmd == 'string' && cmd.startsWith('clickhouse'))
+      console.debug('Sending:', {type: msg.type, cmd})
+    else console.debug('Sending:', msg)
 
     let iv = this.ctx.$crypto.get_random(16)
 

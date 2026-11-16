@@ -149,6 +149,13 @@ class Crypto {
   }
 
 
+  // Takes a buffer, which the caller can overwrite afterwards
+  async rsa_encrypt(key, data) {
+    return this.util.buf2str(
+      await this.subtle.encrypt({name: 'RSA-OAEP'}, key, data))
+  }
+
+
    async pubkey_id(key) {
     let jwk  = await this.export('jwk', key)
     let hash = await this.sha256(this.util.base64_decode(jwk.n))
