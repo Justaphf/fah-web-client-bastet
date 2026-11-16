@@ -375,7 +375,7 @@ class Unit {
   }
 
 
-  get run_time() {return this.util.time_interval(this.run_time_secs)}
+  get run_time() {return this.util.time_interval_full(this.run_time_secs)}
 
 
   get cs() {return (this.wu.cs || []).join(', ')}
