@@ -259,6 +259,13 @@ const gpu_stat_fields = {
 }
 
 
+// Shown in the statistics tables only, not as trends or columns
+const gpu_stat_table_fields = {
+  ppd: {label: 'PPD', units: '',
+        format: v => is_number(v) ? Math.round(v).toLocaleString() : ''},
+}
+
+
 const gpu_stat_states = {
   pstate:     {label: 'P-State',    format: s => `P${s}`},
   pcie_gen:   {label: 'PCIe Gen',   format: s => `Gen${s}`},
@@ -473,6 +480,8 @@ class Unit {
     let fan = /^fan(\d+)$/.exec(name)
     if (fan) return {label: `Fan ${+fan[1] + 1}`, units: '%'}
     if (Object.hasOwn(gpu_stat_fields, name)) return gpu_stat_fields[name]
+    if (Object.hasOwn(gpu_stat_table_fields, name))
+      return gpu_stat_table_fields[name]
     return {label: name, units: ''}
   }
 
@@ -484,6 +493,12 @@ class Unit {
 
 
   static format_stat_mean(v) {return is_number(v) ? v.toFixed(1) : ''}
+
+
+  // Display name of a finished unit's result
+  static result_text(result) {
+    return status[String(result).toUpperCase()] || result
+  }
 
 
   // Rare states stay visible instead of rounding to zero
