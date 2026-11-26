@@ -83,6 +83,7 @@ export default {
 
   data() {
     return {
+      stats_offset: 0,
       filter: {
         machine:   'Any',
         project:   'Any',
@@ -195,13 +196,94 @@ export default {
     },
   },
 
+
   created() {this.default_filter = Object.assign({}, this.filter)},
-  mounted() {this.$machs.wus_enable(true)},
+
+
+  mounted() {
+    this.$machs.wus_enable(true)
+    this.stats_observer = new ResizeObserver(this.on_stats_resize)
+    this.stats_observer.observe(this.$refs.stats)
+    this.stats_observer.observe(this.$el.querySelector('.view-header'))
+    this.stats_observer.observe(this.$refs.units)
+    this.place_headers()
+    window.addEventListener('resize', this.on_stats_resize)
+    document.addEventListener('keydown', this.on_key)
+  },
+
+
+  unmounted() {
+    this.stats_observer.disconnect()
+    window.removeEventListener('resize', this.on_stats_resize)
+    document.removeEventListener('keydown', this.on_key)
+  },
 
 
   methods: {
     reset() {Object.assign(this.filter, this.default_filter)},
-    format_tpf(tpf) {return tpf ? this.$util.time_interval(tpf) : '???'}
+    format_tpf(tpf) {return tpf ? this.$util.time_interval(tpf) : '???'},
+
+
+    // The stats stay under the page header only if that leaves room for the
+    // column headers and six rows, and no history wider than the page scrolls
+    // past beside them.  Skipped while the page is kept alive but not shown.
+    on_stats_resize() {
+      let stats = this.$refs.stats
+      if (!stats.isConnected) return
+
+      let height = stats.getBoundingClientRect().height
+      let header = this.$el.querySelector('.view-header')
+        .getBoundingClientRect().height
+      let units = this.$refs.units
+      let row = units.firstElementChild.getBoundingClientRect().height
+      let box = units.parentElement
+      let wide = getComputedStyle(box).overflowX == 'visible' &&
+        box.getBoundingClientRect().width + 1 < units.scrollWidth
+      let sticky = !wide && header + height + 7 * row <= window.innerHeight
+
+      // Column headers 1px under the stats as under the page header
+      let offset = sticky ? height - 1 : 0
+      if (offset == this.stats_offset) return
+      this.stats_offset = offset
+      this.place_headers()
+    },
+
+
+    // Only the column headers get the offset, on the page it would restyle
+    // every history cell.  They are observed because their widths follow the
+    // history's, which decides whether the stats stick.
+    place_headers() {
+      let offset = this.stats_offset + 'px'
+      let top = `calc(var(--view-header-height, 1px) - 1px + ${offset})`
+      let cells = this.$refs.units.querySelectorAll(':scope > .unit-header')
+      for (let e of cells) {
+        e.style.top = top
+        this.stats_observer.observe(e)
+      }
+    },
+
+
+    // Only a focus the Tab key moves is brought into view below.  On document,
+    // the key may come from the body.
+    on_key(e) {
+      if (e.key != 'Tab' || e.altKey || e.ctrlKey || e.metaKey) return
+      if (!this.$el.isConnected) return
+      this.tabbing = true
+      setTimeout(() => this.tabbing = false)
+    },
+
+
+    // Brings a row focused by Tab out from under the stuck stats and column
+    // headers
+    on_row_focus(e) {
+      let tabbing = this.tabbing
+      this.tabbing = false
+      if (!tabbing || !this.stats_offset) return
+      let header = this.$refs.units.firstElementChild
+      let dy = e.target.getBoundingClientRect().top -
+        header.getBoundingClientRect().bottom
+      if (dy < 0) window.scrollBy(0, dy)
+    },
   }
 }
 </script>
@@ -211,106 +293,110 @@ export default {
   MainHeader
 
   .view-body
-    HelpBalloon.header-title(name="Work Unit Stats"): p.
-      Filter Work Units to compute stats on different groups of units.
+    .stats-block(ref="stats", :class="{'stats-sticky': stats_offset}")
+      HelpBalloon.header-title(name="Work Unit Stats"): p.
+        Filter Work Units to compute stats on different groups of units.
 
-    table.view-table.wu-filters
-      thead
-        tr
-          th Machine
-          th Project
-          th Core
-          th OS
-          th State
-          th Resources
-          th Within
-          th Complete
-          th.actions Actions
+      table.view-table.wu-filters
+        thead
+          tr
+            th Machine
+            th Project
+            th Core
+            th OS
+            th State
+            th Resources
+            th Within
+            th Complete
+            th.actions Actions
 
-      tbody
-        tr
-          td
-            select(v-model="filter.machine")
-              option(value="Any") Any
-              option(v-for="machine in machines", :value="machine") {{machine}}
+        tbody
+          tr
+            td
+              select(v-model="filter.machine")
+                option(value="Any") Any
+                option(v-for="machine in machines",
+                  :value="machine") {{machine}}
 
-          td
-            select(v-model="filter.project")
-              option(value="Any") Any
-              option(v-for="project in projects", :value="project") {{project}}
+            td
+              select(v-model="filter.project")
+                option(value="Any") Any
+                option(v-for="project in projects",
+                  :value="project") {{project}}
 
-          td
-            select(v-model="filter.core")
-              option(value="Any") Any
-              option(v-for="core in cores", :value="core") {{core}}
+            td
+              select(v-model="filter.core")
+                option(value="Any") Any
+                option(v-for="core in cores", :value="core") {{core}}
 
-          td
-            select(v-model="filter.os")
-              option(value="Any") Any
-              option(v-for="os in oses", :value="os") {{os}}
+            td
+              select(v-model="filter.os")
+                option(value="Any") Any
+                option(v-for="os in oses", :value="os") {{os}}
 
-          td
-            select(v-model="filter.state")
-              option(value="Any") Any
-              option(v-for="v in states", :value="v") {{v}}
+            td
+              select(v-model="filter.state")
+                option(value="Any") Any
+                option(v-for="v in states", :value="v") {{v}}
 
-          td
-            select(v-model="filter.resources")
-              option(value="Any") Any
-              option(v-for="r in resources", :value="r") {{r}}
+            td
+              select(v-model="filter.resources")
+                option(value="Any") Any
+                option(v-for="r in resources", :value="r") {{r}}
 
-          td(title="Only include units within this number of days.")
-            input(v-model="filter.days", type=number, placeholder="days",
-              :class="{error: !isFinite(filter.days)}")
+            td(title="Only include units within this number of days.")
+              input(v-model="filter.days", type=number, placeholder="days",
+                :class="{error: !isFinite(filter.days)}")
 
-          td(title="Only include completed units.")
-            input(type="checkbox", v-model="filter.complete")
+            td(title="Only include completed units.")
+              input(type="checkbox", v-model="filter.complete")
 
-          td.actions
-            span
-              Button.button-icon(icon="refresh", @click="reset",
-                title="Reset stats filter")
+            td.actions
+              span
+                Button.button-icon(icon="refresh", @click="reset",
+                  title="Reset stats filter")
 
-    p(v-if="!wus.length") No matching work units.
-    table.view-table.wu-stats(v-else)
-      thead
-        tr
-          th
-          th Average
-          th Min
-          th Max
+      p(v-if="!wus.length") No matching work units.
+      table.view-table.wu-stats(v-else)
+        thead
+          tr
+            th
+            th Average
+            th Min
+            th Max
 
-      tbody
-        tr(title="Time Per Frame. Time to complete 1% of the unit.")
-          th
-            HelpBalloon(name="TPF"): p Time Per Frame
-          td {{tpf_avg}}
-          td {{tpf_min}}
-          td {{tpf_max}}
+        tbody
+          tr(title="Time Per Frame. Time to complete 1% of the unit.")
+            th
+              HelpBalloon(name="TPF"): p Time Per Frame
+            td {{tpf_avg}}
+            td {{tpf_min}}
+            td {{tpf_max}}
 
-        tr(title="Points Per Day")
-          th
-            HelpBalloon(name="PPD"): p.
-              Estimated average, min and max over the selected period,
-              calculated from locally stored work unit PPD estimates and run
-              times. This is not based on the actual credit awarded.
+          tr(title="Points Per Day")
+            th
+              HelpBalloon(name="PPD"): p.
+                Estimated average, min and max over the selected period,
+                calculated from locally stored work unit PPD estimates and run
+                times. This is not based on the actual credit awarded.
 
-          td {{ppd_avg}}
-          td {{ppd_min}}
-          td {{ppd_max}}
+            td {{ppd_avg}}
+            td {{ppd_min}}
+            td {{ppd_max}}
 
-        tr
-          th
-            HelpBalloon(name="Estimated Credit"): p.
-              Estimated points calculated from locally stored PPD estimates
-              and work unit run times. This may differ from the actual credit
-              awarded by Folding@home.
-          td(colspan="3") {{credit_estimated_sum}}
+          tr
+            th
+              HelpBalloon(name="Estimated Credit"): p.
+                Estimated points calculated from locally stored PPD estimates
+                and work unit run times. This may differ from the actual credit
+                awarded by Folding@home.
+            td(colspan="3") {{credit_estimated_sum}}
 
-    HelpBalloon.header-title(name="Recent Work Unit History"): p.
-      A log of recent work WUs completed by your machines.
+      HelpBalloon.header-title(name="Recent Work Unit History"): p.
+        A log of recent work WUs completed by your machines.
 
-    .units-view(:style="Unit.get_column_grid_style(columns, ' 1fr')")
+    .units-view(ref="units", @focusin="on_row_focus",
+      :style="Unit.get_column_grid_style(columns, ' 1fr')")
       UnitHeaders(:columns="columns") Info
 
       UnitsView(:units="wus", :columns="columns", v-slot="{unit}")
@@ -321,6 +407,35 @@ export default {
 <style lang="stylus">
 .wus-view
   .view-body
+    .stats-block
+      display flex
+      flex-direction column
+      gap var(--gap)
+      // Opaque over the gaps above and below, rows do not show through.  Wide
+      // enough for the table edges, so its text keeps subpixel antialiasing,
+      // and 1px short of the column headers' top border.
+      margin calc(var(--gap) * -1) -2px calc(1px - var(--gap))
+      padding var(--gap) 2px calc(var(--gap) - 1px)
+      background var(--body-bg)
+
+      &.stats-sticky
+        position sticky
+        top calc(var(--view-header-height, 1px) - 1px)
+        z-index 2
+
+        // An open help balloon goes over the page header.  Its fixed parts
+        // are placed in the block, else they miss the sticky offset.
+        &:has(.help-balloon > span)
+          z-index 11
+          contain layout
+          // Clear of the page header's bottom border
+          background linear-gradient(transparent 1px, var(--body-bg) 0)
+
+          .help-overlay
+            inset -100vh -100vw
+            width auto
+            height auto
+
     .wu-filters
       td
         padding 0
