@@ -78,12 +78,21 @@ function format_tpf(tpf) {return tpf ? this.$util.time_interval(tpf) : '???'}
 function format_ppd(ppd) {return isFinite(ppd) ? ppd.toLocaleString() : '???'}
 
 
+// Remembered in this browser only
+function stats_collapsed() {
+  try {
+    return localStorage.getItem('fah-wus-stats-collapsed') == 'true'
+  } catch (e) {return false}
+}
+
+
 export default {
   name: 'WUsView',
 
   data() {
     return {
       stats_offset: 0,
+      stats_collapsed: stats_collapsed(),
       filter: {
         machine:   'Any',
         project:   'Any',
@@ -107,6 +116,12 @@ export default {
 
     Unit() {return Unit},
     all_wus() {return Array.from(this.$machs.get_units()).sort(cmp_wus)},
+
+
+    filtered() {
+      return this.all_wus.length &&
+        !this.$util.isEqual(this.filter, this.default_filter)
+    },
 
 
     wus() {
@@ -224,6 +239,54 @@ export default {
     format_tpf(tpf) {return tpf ? this.$util.time_interval(tpf) : '???'},
 
 
+    stats_stuck() {
+      let header = this.$el.querySelector('.view-header')
+      return !!this.stats_offset && this.$refs.stats.getBoundingClientRect()
+        .top < header.getBoundingClientRect().bottom
+    },
+
+
+    toggle_stats() {
+      // An open help balloon locks scrolling, close it first
+      let overlay = [...this.$refs.stats.querySelectorAll('.help-overlay')]
+        .find(e => e.getClientRects().length)
+      if (!overlay) return this.flip_stats()
+      overlay.click()
+      this.$nextTick(this.flip_stats)
+    },
+
+
+    flip_stats() {
+      let stuck = this.stats_stuck()
+      let y = window.scrollY
+      this.stats_collapsed = !this.stats_collapsed
+
+      try {
+        localStorage.setItem('fah-wus-stats-collapsed', this.stats_collapsed)
+      } catch (e) {}
+
+      this.$nextTick(() => {
+        this.on_stats_resize()
+
+        // Expanded filters that no longer stick are shown at the page top
+        if (!this.stats_collapsed && !this.stats_offset)
+          window.scrollTo(window.scrollX, 0)
+
+        // The column headers follow a stuck block, so undo scroll anchoring
+        // to keep the rows under them in place
+        else if (stuck && this.stats_offset && window.scrollY != y)
+          window.scrollTo(window.scrollX, y)
+      })
+    },
+
+
+    on_toggle_key(e) {
+      if (e.ctrlKey || e.altKey || e.shiftKey || e.metaKey) return
+      e.preventDefault()
+      if (!e.repeat) this.toggle_stats()
+    },
+
+
     // The stats stay under the page header only if that leaves room for the
     // column headers and six rows, and no history wider than the page scrolls
     // past beside them.  Skipped while the page is kept alive but not shown.
@@ -294,10 +357,19 @@ export default {
 
   .view-body
     .stats-block(ref="stats", :class="{'stats-sticky': stats_offset}")
-      HelpBalloon.header-title(name="Work Unit Stats"): p.
-        Filter Work Units to compute stats on different groups of units.
+      .stats-title
+        HelpBalloon.header-title(name="Work Unit Stats"): p.
+          Filter Work Units to compute stats on different groups of units.
 
-      table.view-table.wu-filters
+        .header-title(v-if="filtered") ({{wus.length}} of {{all_wus.length}})
+
+        Button.button-icon(role="button", tabindex="0",
+          :icon="stats_collapsed ? 'chevron-down' : 'chevron-up'",
+          :title="(stats_collapsed ? 'Show' : 'Hide') + ' Work Unit stats'",
+          :aria-expanded="String(!stats_collapsed)", @click="toggle_stats",
+          @keydown.enter.space="on_toggle_key")
+
+      table.view-table.wu-filters(v-show="!stats_collapsed")
         thead
           tr
             th Machine
@@ -356,8 +428,8 @@ export default {
                 Button.button-icon(icon="refresh", @click="reset",
                   title="Reset stats filter")
 
-      p(v-if="!wus.length") No matching work units.
-      table.view-table.wu-stats(v-else)
+      p(v-if="!wus.length", v-show="!stats_collapsed") No matching work units.
+      table.view-table.wu-stats(v-else, v-show="!stats_collapsed")
         thead
           tr
             th
@@ -417,6 +489,14 @@ export default {
       margin calc(var(--gap) * -1) -2px calc(1px - var(--gap))
       padding var(--gap) 2px calc(var(--gap) - 1px)
       background var(--body-bg)
+
+      .stats-title
+        display flex
+        align-items center
+        gap var(--gap)
+
+        > .button
+          margin-left auto
 
       &.stats-sticky
         position sticky
