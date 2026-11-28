@@ -69,7 +69,9 @@ class NodeMachConn extends MachConnection {
 
     let iv = this.ctx.$crypto.get_random(16)
 
-    let payload = JSON.stringify(msg)
+    // The client reads UTF-8
+    let payload = new TextEncoder().encode(JSON.stringify(msg))
+    payload = this.ctx.$util.buf2str(payload)
     payload = await this.ctx.$crypto.aes(this.key, iv, payload, true)
     payload = this.ctx.$util.urlbase64_encode(payload)
 
@@ -96,6 +98,7 @@ class NodeMachConn extends MachConnection {
     if (msg.compression)
       payload = await this.ctx.$util.decompress(payload, msg.compression)
 
+    payload = new TextDecoder().decode(this.ctx.$util.str2buf(payload))
     payload = JSON.parse(payload)
 
     if (payload.session != this.ctx.$node.sid)
