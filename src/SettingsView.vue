@@ -411,6 +411,9 @@ export default {
     // Only valid settings are sent, as they were when Save was pressed.  Edits
     // made while saving stay unsaved.
     async save(to) {
+      // Settings still being imported into the form are not wanted after Save,
+      // also when nothing is sent
+      if (this.clickhouse) this.clickhouse.stop_import()
       if (this.saving) return
 
       let saved  = this.modified

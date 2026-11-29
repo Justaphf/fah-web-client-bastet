@@ -60,6 +60,15 @@ const operations = new WeakMap()
 // Seconds between reads of the settings while the tab is shown
 const refresh_wait = 15
 
+// Seconds to find the machines to import from, and to read one
+const import_wait = 10
+
+// Seconds after which they are asked again when the control is used
+const import_fresh = 30
+
+// Milliseconds the machines must stay unchanged before they are asked
+const import_settle = 300
+
 
 // The client takes a URL without a scheme as https
 function normalize_url(url) {
@@ -74,6 +83,34 @@ function utf8(s) {return new TextEncoder().encode(s)}
 
 // The client counts limits in UTF-8 bytes
 function bytes(s) {return utf8(s).length}
+
+
+// Resolves with nothing once the time is up
+function within(promise, ms) {
+  let timer
+  let timeout =
+    new Promise(resolve => timer = setTimeout(resolve, Math.max(0, ms)))
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
+}
+
+
+// A status of a machine whose settings can be read from here
+function readable(reply) {
+  return !!reply && !reply.error && !reply.code &&
+    typeof reply.state == 'string' && !!reply.state
+}
+
+
+// What an import takes from another machine's saved settings
+function import_values(reply) {
+  let config = reply && !reply.error && !reply.code && reply.config
+  if (!config || typeof config != 'object') return
+
+  let {enabled, url, database, user, ca, queue_max} = config
+  if (typeof enabled != 'boolean' || !Number.isInteger(queue_max) ||
+      ![url, database, user, ca].every(s => typeof s == 'string')) return
+  return {enabled, url, database, user, ca, queue_max}
+}
 
 
 export default {
@@ -102,6 +139,16 @@ export default {
       test:           undefined,
       edits:          0,
       type:           'clickhouse',
+
+      // Importing the settings of another machine into the form
+      import_sources:   [],
+      import_searching: false,
+      import_found:     0,
+      import_late:      false,
+      import_reading:   '',
+      import_error:     '',
+      import_hint:      false,
+      import_id:        ''
     }
   },
 
@@ -120,8 +167,33 @@ export default {
 
     // A new relayed login is checked at once, its state may never come
     conn() {
+      this.cancel_import()
       if (this.key_unusable()) this.discard()
     },
+
+    // Once the watchers above have cancelled what they cancel.  A Save
+    // neither drops the entries nor asks again.  A burst of changes is asked
+    // about once.
+    import_targets: {
+      flush: 'post',
+      handler(targets) {
+        if (this.saving) return
+        let last = this.import_last
+        this.import_last = targets
+        if (!targets) return this.cancel_import()
+
+        let same = !!last && last.length == targets.length &&
+          targets.every((conn, i) => conn === last[i])
+        if (same && (this.import_searching || this.import_found)) return
+        if (!last) return this.find_sources()
+
+        this.stop_search()
+        this.import_searching = true
+        this.import_timer = setTimeout(this.find_sources, import_settle)
+      }
+    },
+
+    password(p) {if (p) this.import_hint = false}
   },
 
 
@@ -248,6 +320,53 @@ export default {
     locked() {return this.saving || !this.connected},
 
 
+    // Not while the saved settings of this machine cannot be read
+    import_usable() {
+      return !this.locked && !this.read_error && !this.storage_failed &&
+        !this.denied
+    },
+
+
+    // The connections the entries were asked over.  None while the control
+    // is not shown or cannot be used.
+    import_targets() {
+      if (!this.shown || !this.form || !this.import_usable) return
+      return [this.conn,
+        ...this.import_candidates().map(mach => toRaw(mach.get_conn()))]
+    },
+
+
+    import_prompt() {
+      return this.import_reading ?
+        `Importing settings from ${this.import_reading}...` : 'Select a machine'
+    },
+
+
+    // A listed machine that can be imported from
+    import_source() {
+      let id = this.import_id
+      return this.import_list.find(s => s.id == id && s.configured)
+    },
+
+
+    can_import() {
+      return this.import_usable && !!this.import_found &&
+        !this.import_searching && !!this.import_source
+    },
+
+
+    // Machines of the same name are told apart by their id
+    import_list() {
+      let names = Object.create(null)
+      for (let s of this.import_sources)
+        names[s.name] = (names[s.name] || 0) + 1
+
+      return this.import_sources.map(s => Object.assign({}, s, {
+        text: 1 < names[s.name] ? `${s.name} (${s.id.slice(0, 8)})` : s.name
+      })).sort((a, b) => a.text.localeCompare(b.text))
+    },
+
+
     can_test() {
       return this.valid && !!this.url && !!this.form.database && !this.busy &&
         !this.test_running && this.connected
@@ -308,8 +427,10 @@ export default {
 
 
   mounted() {
-    this.tests  = 0
-    this.missed = true
+    this.tests    = 0
+    this.searches = 0
+    this.imports  = 0
+    this.missed   = true
     this.show()
   },
 
@@ -317,6 +438,7 @@ export default {
   beforeUnmount() {
     this.left = true
     clearInterval(this.timer)
+    this.cancel_import()
     this.password = ''
   },
 
@@ -328,6 +450,8 @@ export default {
     // Nothing is read while the tab is hidden.  Shown, it reads at once: as a
     // reconnection does when it has no form or missed one, else a refresh.
     show() {
+      // Leaving the tab drops the import entries, also during a Save
+      if (!this.shown) this.cancel_import()
       clearInterval(this.timer)
       if (!this.shown || this.denied) return
       this.timer = setInterval(this.refresh, refresh_wait * 1000)
@@ -382,6 +506,7 @@ export default {
     // Once the key cannot be used, what the machine sent and what was typed
     // for it go
     discard() {
+      this.cancel_import()
       this.testing        = false
       this.form           = undefined
       this.saved          = undefined
@@ -397,6 +522,7 @@ export default {
       this.read_error     = ''
       this.storage_failed = false
       this.load_error     = ''
+      this.import_hint    = false
     },
 
 
@@ -517,6 +643,7 @@ export default {
     toggle_clear() {
       this.clear_password = !this.clear_password
       this.password = ''
+      if (this.clear_password) this.import_hint = false
       this.edited()
     },
 
@@ -634,6 +761,7 @@ export default {
       this.clear_password = false
       this.stale          = false
       this.read_error     = ''
+      this.import_hint    = false
       return true
     },
 
@@ -670,6 +798,205 @@ export default {
 
       this.refresh()
     },
+
+
+    // A relayed machine only with a key that can be used and while it is a
+    // machine of the account
+    import_allowed(mach) {
+      if (!mach.get_info().clickhouse) return false
+      if (mach.is_direct()) return true
+
+      let conn  = toRaw(mach.get_conn())
+      let id    = mach.get_id()
+      let machs = this.$account.data.machines || []
+      return !!conn && !!(conn.get_login() || {}).key &&
+        machs.some(m => m.id == id)
+    },
+
+
+    // Hidden machines too: one reachable both ways comes once per connection
+    import_candidates() {
+      let id = this.mach.get_id()
+      return Object.values(this.$machs.machines).filter(mach =>
+        mach.is_connected() && mach.get_id() && mach.get_id() != id &&
+        this.import_allowed(mach))
+    },
+
+
+    // The machine of a listed source, if it can still be read from here
+    import_machine(source) {
+      let machs = this.$machs
+      let mach  = source.direct ? machs.get_direct() : machs.get(source.id)
+      if (mach && mach.get_id() == source.id &&
+          this.import_candidates().includes(mach)) return mach
+    },
+
+
+    // Replies are dropped once the form they were for is gone
+    import_current(op) {
+      return !this.left && !this.denied && !!this.form && this.shown &&
+        this.is_current(op)
+    },
+
+
+    // An import still being read is not wanted any more
+    stop_import() {
+      this.imports++
+      this.import_reading = ''
+      this.import_error   = ''
+    },
+
+
+    // A search still running is not wanted any more, its entries stay
+    stop_search() {
+      this.searches++
+      clearTimeout(this.import_timer)
+    },
+
+
+    cancel_import() {
+      this.stop_search()
+      this.stop_import()
+      this.import_id        = ''
+      this.import_sources   = []
+      this.import_searching = false
+      this.import_found     = 0
+    },
+
+
+    refresh_sources() {
+      if (this.import_targets && !this.import_searching &&
+          import_fresh * 1000 < Date.now() - this.import_found)
+        this.find_sources()
+    },
+
+
+    // Asks every candidate when the control is shown, when the machines
+    // change and on use once the answers are old.  A machine that answers
+    // from both connections is listed by the direct one.  One whose
+    // connection closed or was replaced meanwhile was not late.  The earlier
+    // entries and the selection stay until all have answered.
+    async find_sources() {
+      let search   = ++this.searches
+      let op       = this.operation()
+      let deadline = Date.now() + import_wait * 1000
+      let current  = () => search == this.searches && Date.now() < deadline &&
+        this.import_current(op)
+      let late     = new Set()
+      let sources  = []
+
+      this.import_searching = true
+
+      let ask = async mach => {
+        let id     = mach.get_id()
+        let conn   = toRaw(mach.get_conn())
+        let direct = mach.is_direct()
+        let reply  = await within(mach.request_clickhouse(
+          'clickhouse_status', {}, import_wait, current), deadline - Date.now())
+
+        if (search != this.searches) return
+        if (!this.import_current(op)) return this.cancel_import()
+
+        if (!reply) {
+          if (mach.is_connected() && toRaw(mach.get_conn()) === conn)
+            late.add(id)
+          return
+        }
+
+        // Also listed with nothing to import, but cannot be chosen then
+        if (!readable(reply)) return
+        let name       = mach.get_name()
+        let unreadable = !!reply.unreadable
+        let configured = !!reply.configured && !unreadable
+        let source     = sources.find(s => s.id == id)
+        let entry      = {name, direct, configured, unreadable}
+        if (!source) sources.push(Object.assign({id}, entry))
+        else if (direct) Object.assign(source, entry)
+      }
+
+      await Promise.all(this.import_candidates().map(ask))
+      if (search != this.searches) return
+      if (!this.import_current(op)) return this.cancel_import()
+      this.import_sources   = sources
+      this.import_searching = false
+      this.import_found     = Date.now()
+      this.import_late      =
+        [...late].some(id => !sources.some(s => s.id == id))
+
+      // The selection is kept while its machine is listed and configured
+      let id = this.import_id
+      if (!sources.some(s => s.id == id && s.configured)) this.import_id = ''
+    },
+
+
+    // Why a listed machine cannot be imported from
+    import_note(source) {
+      if (source.unreadable) return ' (settings cannot be read)'
+      return source.configured ? '' : ' (not configured)'
+    },
+
+
+    import_failed(name, reply) {
+      if (!reply) return `No reply from ${name}`
+      if (reply.code == 'local_only')
+        return `${name} only shows its settings to a browser on the machine ` +
+          'itself or to a page signed in to its account'
+      return `The settings of ${name} could not be read` +
+        (reply.error ? ': ' + reply.error : '')
+    },
+
+
+    // The control shows its first entry again
+    import_selected() {
+      let source = this.can_import && this.import_source
+      this.import_id = ''
+      if (source) this.import_from(source)
+    },
+
+
+    // Six fields of the form, never the password.  Nothing is saved, the
+    // page's Save and Cancel apply as after typing.  A later choice wins.
+    async import_from(source) {
+      let run      = ++this.imports
+      let op       = this.operation()
+      let mach     = this.import_machine(source)
+      let name     = source.text
+      let deadline = Date.now() + import_wait * 1000
+      let current  = () => run == this.imports && Date.now() < deadline &&
+        this.import_current(op)
+
+      this.import_reading = ''
+      this.import_error   = ''
+      if (!mach)
+        return this.import_error = `${name} can no longer be read from here`
+
+      this.import_reading = name
+      let reply = await within(mach.request_clickhouse(
+        'clickhouse', {}, import_wait, current), deadline - Date.now())
+
+      if (run != this.imports) return
+      if (!this.import_current(op)) return this.cancel_import()
+      this.import_reading = ''
+
+      let values = import_values(reply)
+      if (!values)
+        return this.import_error =
+          this.import_failed(name, reply) + ', nothing was imported'
+
+      // Its URL or database may have been removed since it was asked
+      if ((reply.status || {}).configured === false) {
+        let listed = this.import_sources.find(s => s.id == source.id)
+        if (listed) listed.configured = false
+        return this.import_error =
+          `${name} is not configured, nothing was imported`
+      }
+
+      Object.assign(this.form, values)
+      this.password       = ''
+      this.clear_password = false
+      this.import_hint    = !!reply.password_set
+      this.edited()
+    }
   }
 }
 </script>
@@ -707,6 +1034,37 @@ fieldset.settings.view-panel.clickhouse-settings
   p.clickhouse-note(v-else-if="!form") Loading...
 
   template(v-else)
+    .setting
+      HelpBalloon(name="Import Settings"): p.
+        Imports the settings of the selected machine into the form, all
+        except the password.  Nothing is saved until Save, and Cancel undoes
+        it.
+
+      .clickhouse-import
+        select(v-model="import_id", :disabled="!import_usable",
+          @focus="refresh_sources",
+          title="The machine to import the settings from")
+          option(value="") {{import_prompt}}
+          option(v-if="!import_found", disabled) Looking for machines...
+
+          template(v-else)
+            option(v-for="source in import_list", :key="source.id",
+              :value="source.id", :disabled="!source.configured")
+              | {{source.text}}{{import_note(source)}}
+
+            option(v-if="!import_list.length", disabled).
+              No other machine's settings can be read from here
+            option(v-if="import_late", disabled).
+              Some machines did not answer in time
+
+        Button(text="Import", icon="download", :disabled="!can_import",
+          @click="import_selected",
+          title="Import the settings except the password")
+
+    .setting(v-if="import_error")
+      label
+      .clickhouse-import-error {{import_error}}
+
     .setting
       HelpBalloon(name="Type"): p.
         The kind of database to send to.  ClickHouse over its HTTP interface,
@@ -774,6 +1132,12 @@ fieldset.settings.view-panel.clickhouse-settings
           Button.button-icon(:icon="clear_password ? 'undo' : 'trash'",
             @click="toggle_clear", :disabled="locked",
             :title="clear_title")
+
+      .setting(v-if="import_hint")
+        label
+        .clickhouse-import-hint.
+          The source machine has a password stored.  It cannot be imported,
+          enter it here.
 
       .setting
         HelpBalloon(name="CA Certificate"): p.
@@ -874,6 +1238,22 @@ fieldset.settings.view-panel.clickhouse-settings
     display flex
     align-items center
     gap var(--gap)
+
+  .clickhouse-import
+    display flex
+    align-items center
+    gap var(--gap)
+
+    select
+      flex 1
+      width 0
+      min-width 0
+
+  .clickhouse-import-error
+    color var(--error-color)
+
+  .clickhouse-import-hint
+    color var(--subtitle-color)
 
   .clickhouse-ca
     display flex
