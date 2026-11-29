@@ -63,6 +63,10 @@ export default {
   .outdated
     text-decoration none
 
+  &.unit-final
+    color var(--state-credited)
+    text-decoration underline dotted
+
   &.unit-progress > div
     width 100%
 

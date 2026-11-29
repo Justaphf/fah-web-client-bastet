@@ -100,7 +100,7 @@ const sort_values = {
   status:      u => u._status_text,
   status_text: u => u._status_text,
   progress:    u => parseFloat(u.progress),
-  ppd:         u => u.ppd_raw,
+  ppd:         u => u.ppd_value,
   eta:         u => u.eta_secs,
   tpf:         u => u.tpf_secs,
   os:          u => u.os_title,
@@ -272,7 +272,48 @@ class Unit {
 
 
   get ppd_raw() {return this.unit.ppd || 0}
-  get ppd()     {return this.ppd_raw.toLocaleString()}
+  get ppd()     {return this.ppd_value.toLocaleString()}
+
+
+  // From the credit once the client has recorded it
+  get ppd_final() {
+    let {credit, run_time} = this.unit
+    if (!Number.isFinite(credit)) return
+    if (!credit) return 0
+    if (0 < run_time) return Math.round(credit * 86400 / run_time)
+  }
+
+
+  get ppd_value() {
+    let ppd = this.ppd_final
+    return ppd == undefined ? this.ppd_raw : ppd
+  }
+
+
+  get ppd_title() {
+    let credit = this.unit.credit
+    if (this.ppd_final == undefined) return 'Estimated Points Per Day'
+    if (!credit) return 'Final Points Per Day, not credited'
+
+    let points = credit.toLocaleString() + (credit == 1 ? ' point' : ' points')
+    return `Final Points Per Day from ${points} credited`
+  }
+
+
+  // Shown once the machine has recorded a credit, so a client that does not
+  // look credits up shows nothing.  The client gives up after 7 days.
+  get final_credit() {
+    let {credit, result, end_time} = this.unit
+    if (Number.isFinite(credit))
+      return credit ? credit.toLocaleString() : 'Not credited'
+
+    let wus = this.mach.get_data().wus || []
+    if (!result || !wus.some(wu => Number.isFinite(wu.credit))) return
+
+    let week = 7 * 24 * 60 * 60 * 1000
+    let end  = to_ms(end_time || this.assign.time)
+    return end + week < Date.now() ? 'Not known' : 'Not known yet'
+  }
 
 
   get tpf_secs()  {
@@ -486,6 +527,7 @@ class Unit {
     if (name == 'status' || name == 'status_text' || name == 'progress')
       klass += ` state-${this.state.toLowerCase()}`
 
+    if (name == 'ppd' && this.ppd_final) klass += ' unit-final'
     if (odd != undefined) klass += ` row-${odd ? 'odd' : 'even'}`
 
     return klass

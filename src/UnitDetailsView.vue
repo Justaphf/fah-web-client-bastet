@@ -46,7 +46,14 @@ export default {
 
 
   watch: {
-    'unit.project'() {this.load_credits()}
+    'unit.project'() {this.load_credits()},
+
+
+    // A credit that just arrived is not in the cached list
+    'unit.unit'(unit, old) {
+      if (unit && old && unit.id == old.id && Number.isFinite(unit.credit) &&
+          !Number.isFinite(old.credit)) this.load_credits(true)
+    }
   },
 
 
@@ -54,15 +61,24 @@ export default {
 
 
   methods: {
-    async load_credits() {
+    // One request at a time, so that the answers reach the page and the cache
+    // in the order asked.  An answer for a unit no longer shown is dropped.
+    // A fresh request is never answered from the cache but still updates it.
+    async load_credits(fresh) {
       let u = this.unit
       if (!u || !u.project) return
       let path =
         `/project/${u.project}/run/${u.run}/clone/${u.clone}/gen/${u.gen}`
-      this.credits = await this.$api.fetch({
-        path, expire: 10 * 60 * 1000,
+      let read = () => this.$api.fetch({
+        path, expire: fresh ? -1 : 10 * 60 * 1000,
         action: 'Loading Work Unit logged credits'
       })
+      let request = this.credits_request =
+        Promise.resolve(this.credits_request).then(read, read)
+      this.credits_path = path
+      let credits = await request
+      if (path != this.credits_path) return
+      this.credits = credits
       this.loading = false
     }
   }
@@ -100,6 +116,10 @@ export default {
       .info-group
         unit-info(:unit="unit", field="Assign Time")
         unit-info(:unit="unit", field="Base Credit")
+
+      .info-group(v-if="unit.final_credit")
+        info-item(label="Credited", :content="unit.final_credit",
+          title="Points credited by Folding@home")
 
       .info-group
         unit-info(:unit="unit", field="Deadline")

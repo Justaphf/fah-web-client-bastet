@@ -78,6 +78,12 @@ function format_tpf(tpf) {return tpf ? this.$util.time_interval(tpf) : '???'}
 function format_ppd(ppd) {return isFinite(ppd) ? ppd.toLocaleString() : '???'}
 
 
+function still_estimated(count, total) {
+  let verb = count == 1 ? 'is' : 'are'
+  return `${count} of ${total} work units ${verb} still estimated.`
+}
+
+
 // Remembered in this browser only
 function stats_collapsed() {
   try {
@@ -153,26 +159,33 @@ export default {
     tpf_min()   {return this.format_tpf(array_min(this.wus, 'tpf_secs'))},
     tpf_max()   {return this.format_tpf(array_max(this.wus, 'tpf_secs'))},
     tpf_avg()   {return this.format_tpf(array_avg(this.wus, 'tpf_secs'))},
-    ppd_min()   {return format_ppd(array_min(this.wus, 'ppd_raw'))},
-    ppd_max()   {return format_ppd(array_max(this.wus, 'ppd_raw'))},
+    ppd_min()   {return format_ppd(array_min(this.wus, 'ppd_value'))},
+    ppd_max()   {return format_ppd(array_max(this.wus, 'ppd_value'))},
     ppd_avg()   {return format_ppd(this.historical_stats.ppd)},
 
     historical_stats() {
-      let points = 0
-      let count  = 0
-      let first  = undefined
-      let last   = undefined
+      let points    = 0
+      let count     = 0
+      let estimated = 0
+      let first     = undefined
+      let last      = undefined
 
       for (let unit of this.wus) {
-        if (unit.state != 'CREDITED') continue
+        let credit = unit.unit.credit
+        let known  = Number.isFinite(credit) && 0 < credit
+
+        // Credited points count whatever the result, a PPD estimate only for
+        // a credited unit with a run time, a known 0 not at all.
+        if (!known && (credit === 0 || unit.state != 'CREDITED')) continue
 
         let ppd     = unit.ppd_raw
         let seconds = unit.run_time_secs
 
-        if (!isFinite(ppd) || !isFinite(seconds) || seconds <= 0) continue
+        if (!known && (!isFinite(ppd) || !isFinite(seconds) || seconds <= 0))
+          continue
 
-        // Estimate points produced by this WU from its recorded PPD estimate.
-        points += ppd * seconds / 86400
+        points += Number.isFinite(credit) ? credit : ppd * seconds / 86400
+        if (!Number.isFinite(credit)) estimated++
         count++
 
         // Determine the wall-clock period covered by the retained history.
@@ -185,7 +198,7 @@ export default {
         if (isFinite(end) && (!last || last < end)) last = end
       }
 
-      if (!count) return {}
+      if (!count) return {credit: 0}
 
       let period = 0
       let days   = parseFloat(this.filter.days)
@@ -202,7 +215,48 @@ export default {
       return {
         ppd:    period ? Math.round(points * 86400 / period) : undefined,
         credit: points,
+        count,
+        estimated,
       }
+    },
+
+
+    // The help texts tell whether the values are still estimates
+    ppd_help() {
+      let total = this.wus.length
+      let count = this.wus.filter(unit => unit.ppd_final == undefined).length
+
+      if (count == total)
+        return 'Estimated average, min and max over the selected period, ' +
+          'calculated from locally stored work unit PPD estimates and run ' +
+          'times. This is not based on the actual credit awarded.'
+
+      let text = 'Average, min and max over the selected period, calculated ' +
+        'from '
+
+      if (!count)
+        return text + 'the points credited to locally stored work units and ' +
+          'their run times.'
+
+      return text + 'locally stored work unit PPD and run times. ' +
+        still_estimated(count, total)
+    },
+
+
+    credit_help() {
+      let {count, estimated} = this.historical_stats
+
+      if (!count || estimated == count)
+        return 'Estimated points calculated from locally stored PPD ' +
+          'estimates and work unit run times. This may differ from the ' +
+          'actual credit awarded by Folding@home.'
+
+      if (!estimated)
+        return 'Points credited by Folding@home for the selected work units.'
+
+      return "Points credited by Folding@home where a work unit's credit is " +
+        'known, else estimated from its locally stored PPD estimate and run ' +
+        'time. ' + still_estimated(estimated, count)
     },
 
 
@@ -447,10 +501,7 @@ export default {
 
           tr(title="Points Per Day")
             th
-              HelpBalloon(name="PPD"): p.
-                Estimated average, min and max over the selected period,
-                calculated from locally stored work unit PPD estimates and run
-                times. This is not based on the actual credit awarded.
+              HelpBalloon(name="PPD"): p {{ppd_help}}
 
             td {{ppd_avg}}
             td {{ppd_min}}
@@ -458,10 +509,7 @@ export default {
 
           tr
             th
-              HelpBalloon(name="Estimated Credit"): p.
-                Estimated points calculated from locally stored PPD estimates
-                and work unit run times. This may differ from the actual credit
-                awarded by Folding@home.
+              HelpBalloon(name="Estimated Credit"): p {{credit_help}}
             td(colspan="3") {{credit_estimated_sum}}
 
       HelpBalloon.header-title(name="Recent Work Unit History"): p.
